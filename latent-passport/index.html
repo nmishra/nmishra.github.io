@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Latent Passport: upgrade the embedding model without re-embedding</title>
+<style>
+:root{--bg:#0f1420;--fg:#e8ecf4;--mut:#9aa6bd;--acc:#6ea8fe;--ok:#5fd39a;--bad:#ff7b7b;--card:#182036}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:20px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.slide{display:none;min-height:100vh;padding:6vh 8vw 10vh;flex-direction:column;justify-content:center}
+.slide.on{display:flex}
+h1{font-size:2.6em;line-height:1.15;margin:0 0 .4em}h2{font-size:1.8em;margin:0 0 .6em;color:var(--acc)}
+p,li{max-width:46em}li{margin:.35em 0}.mut{color:var(--mut)}.big{font-size:1.25em}
+table{border-collapse:collapse;margin:.5em 0;font-size:.85em}th,td{padding:.45em .9em;border-bottom:1px solid #2a3552;text-align:left}th{color:var(--mut);font-weight:600}
+.hl{color:var(--ok);font-weight:700}.bad{color:var(--bad);font-weight:700}
+.cards{display:flex;gap:1em;flex-wrap:wrap}.card{background:var(--card);border-radius:12px;padding:1em 1.3em;flex:1;min-width:220px}
+.card b{display:block;font-size:1.9em;color:var(--acc)}
+.flow{display:flex;gap:.6em;align-items:stretch;flex-wrap:wrap}.flow div{background:var(--card);padding:.7em 1em;border-radius:10px;flex:1;min-width:140px;font-size:.85em}
+.flow span{align-self:center;color:var(--mut)}
+code{background:var(--card);padding:.1em .4em;border-radius:5px;font-size:.9em}
+.nav{position:fixed;bottom:2vh;right:3vw;color:var(--mut);font-size:.7em}
+.bar{display:flex;align-items:center;gap:.6em;margin:.25em 0;font-size:.8em}.bar i{display:block;height:1.1em;border-radius:4px;background:var(--acc)}
+.bar .l{width:15em}
+</style></head><body>
+
+<section class="slide on">
+<h1>Latent Passport</h1>
+<p class="big">Upgrade your RAG embedding model without re-embedding your documents.</p>
+<p class="mut">Mapping stored vectors from one model's space to another's. Single seed, one model pair, 1.5-1.7B models.<br>Use ← → or space to move through the slides.</p>
+</section>
+
+<section class="slide">
+<h2>The problem</h2>
+<ul>
+<li>A RAG index stores documents as embedding vectors.</li>
+<li>Switch to a newer model and the old vectors no longer match its space.</li>
+<li>The usual fix is to re-read and re-embed every document.</li>
+<li>That is slow: <b>547 s</b> for 1,000 docs in our test, and it grows with the corpus.</li>
+</ul>
+</section>
+
+<section class="slide">
+<h2>The idea</h2>
+<p class="big">Learn a map from the old model's space to the new one's, then convert the stored vectors directly.</p>
+<div class="flow"><div>Old vectors<br><span class="mut">Qwen2.5-1.5B, layer 24</span></div><span>→</span><div>Procrustes map<br><span class="mut">centered, scaled-orthogonal</span></div><span>→</span><div>New-space vectors<br><span class="mut">SmolLM2-1.7B, layer 20</span></div></div>
+<p class="mut">Mapping 1,000 docs took <b>31 ms</b>. Nothing is re-read or re-embedded.</p>
+</section>
+
+<section class="slide">
+<h2>How it is built</h2>
+<ul>
+<li>Embedding = mean-pooled hidden state (first token excluded), centered, top principal components removed, L2-normalised.</li>
+<li>Layers and PC count were chosen on SQuAD <i>train</i> questions.</li>
+<li>The map is fit on 3,000 generic SQuAD-train passages and <b>never on the customer's documents</b>.</li>
+<li>Runs locally in bf16 (fp16 overflows). No API models.</li>
+</ul>
+</section>
+
+<section class="slide">
+<h2>The playground</h2>
+<div class="flow"><div>1. Upload<br><span class="mut">.txt .md .pdf</span></div><span>→</span><div>2. Chunk + embed<br><span class="mut">old model</span></div><span>→</span><div>3. Chat<br><span class="mut">answers with sources</span></div><span>→</span><div>4. Upgrade<br><span class="mut">map every vector</span></div><span>→</span><div>5. Confidence report<br><span class="mut">red / amber / green</span></div></div>
+<p>Three stacks can be compared side by side: old | new + migrated index | new + re-embedded index (validation only).</p>
+</section>
+
+<section class="slide">
+<h2>Result: retrieval on SQuAD validation</h2>
+<p class="mut">1,000 paragraphs, 2,000 real human questions, known-item retrieval.</p>
+<table>
+<tr><th>Index</th><th>Hit@1</th><th>Hit@5</th></tr>
+<tr><td>Old model, native</td><td>44.0%</td><td>73.0%</td></tr>
+<tr><td>New model, re-embedded</td><td>46.9%</td><td>77.0%</td></tr>
+<tr><td><b>New model, migrated</b></td><td class="hl">40.0%</td><td class="hl">70.3%</td></tr>
+<tr><td>Ridge-regression map</td><td>36.8%</td><td>-</td></tr>
+<tr><td>Random / shuffled map (controls)</td><td class="bad">0.1% / 0.1%</td><td>-</td></tr>
+</table>
+<p>Migration keeps <b>85%</b> of the re-embedded Hit@1. Top-5 overlap with re-embedding: 0.72.</p>
+</section>
+
+<section class="slide">
+<h2>Speed</h2>
+<div class="cards">
+<div class="card"><b>31 ms</b>map 1,000 docs</div>
+<div class="card"><b>547 s</b>re-embed 1,000 docs with the new model</div>
+</div>
+<p class="mut">The saving comes from skipping the forward pass through the new model for every document.</p>
+</section>
+
+<section class="slide">
+<h2>The honest reading</h2>
+<ul>
+<li>The map carries retrieval geometry well: controls sit at about 0%.</li>
+<li>A migrated index mostly <b>reproduces the old model's retrieval</b>. It does not capture the new model's gains.</li>
+<li>Held-out layer choice: <b>40.8%</b> migrated vs <b>49.1%</b> re-embedded Hit@1, so re-embedding is still about 8 points better.</li>
+<li>These hidden-state embedders are far weaker than dedicated embedding models.</li>
+<li>The confidence report checks retrieval only. Answer wording can still change with the generator.</li>
+</ul>
+</section>
+
+<section class="slide">
+<h2>Demo corpus: 178 chunks</h2>
+<table>
+<tr><th></th><th>Hit@1</th><th>Hit@5</th></tr>
+<tr><td>Old</td><td>57.5%</td><td>82.5%</td></tr>
+<tr><td>Migrated</td><td>57.5%</td><td>77.5%</td></tr>
+<tr><td>Re-embedded</td><td>57.5%</td><td>85.0%</td></tr>
+</table>
+<p>Verdict: <b style="color:#ffc857">AMBER</b>. The report needs at least 60 chunks; below that it says "too small".</p>
+</section>
+
+<section class="slide">
+<h2>Where it started: Plato's Key playground</h2>
+<p>Activation-space transfer between two frozen local models, following Hazy Research, <i>Plato's Key</i> (2026-11-25).</p>
+<table>
+<tr><th>Experiment</th><th>Result</th></tr>
+<tr><td>E1 factual keys, cross-model</td><td class="hl">83.3% [77-89]</td></tr>
+<tr><td>E3 novel facts, narrow template</td><td>96%, but format-sensitive</td></tr>
+<tr><td>E3 novel facts, diverse held-out</td><td class="bad">32.1% [27-37]</td></tr>
+</table>
+<p class="mut">Controls (random, shuffled, no injection) all at 0%. The diverse number misses the 50% gate, so it is labelled a playground with negative results, not memory migration.</p>
+</section>
+
+<section class="slide">
+<h2>Compression: PCA wins</h2>
+<table>
+<tr><th>Task</th><th>Full</th><th>k=512</th><th>k=256</th><th>k=128</th><th>k=64</th></tr>
+<tr><td>Narrow (n=100)</td><td>99%</td><td>99%</td><td>99%</td><td>96%</td><td>28%</td></tr>
+<tr><td>Diverse (n=156)</td><td>24.4%</td><td>23.7%</td><td>23.1%</td><td>16.0%</td><td>1.9%</td></tr>
+</table>
+<p>k=256 is 17% of the full payload. A VAE was tried and rejected: worse than PCA at every k on the diverse task, and its decoder adds 3-4 MB.</p>
+</section>
+
+<section class="slide">
+<h2>Negative result: mid-session model handoff</h2>
+<p class="mut">60 sessions, 200 questions, recipient answers from the handoff alone.</p>
+<table>
+<tr><th>Handoff</th><th>Accuracy</th><th>Bytes sent</th></tr>
+<tr><td>Text replay (baseline)</td><td class="hl">94%</td><td>149</td></tr>
+<tr><td>Latent, full width</td><td class="bad">19%</td><td>126,618</td></tr>
+<tr><td>Latent, PCA 256</td><td class="bad">18.5%</td><td>21,103</td></tr>
+<tr><td>PCA 256 + merge 2 tokens/slot</td><td class="bad">0.5%</td><td>10,667</td></tr>
+</table>
+<p>Latent handoff is 140x-850x larger, saves no latency and is far less accurate. Text replay wins on every axis.</p>
+</section>
+
+<section class="slide">
+<h2>Limits</h2>
+<ul>
+<li>Single seed, one model pair, 1.5-1.7B models on a 16 GB machine.</li>
+<li>E1 has 132 test trials, below the 300-case gate.</li>
+<li>Temporal checkpoints (FR-10) not built. No batch CLI export (FR-07 partial).</li>
+<li>Next: test with a dedicated embedding model pair, more seeds, and larger corpora.</li>
+</ul>
+</section>
+
+<section class="slide">
+<h1>Takeaway</h1>
+<p class="big">Migrating an index is <span class="hl">~17,000x faster</span> than re-embedding and keeps <span class="hl">85%</span> of the retrieval quality.</p>
+<p class="big">It reproduces the old model's retrieval rather than gaining the new model's. Use it when speed matters more than the last 8 points.</p>
+</section>
+
+<div class="nav"><span id="n">1</span> / <span id="t"></span></div>
+<script>
+const s=[...document.querySelectorAll('.slide')];let i=0;
+document.getElementById('t').textContent=s.length;
+function go(k){i=Math.max(0,Math.min(s.length-1,k));s.forEach((e,j)=>e.classList.toggle('on',j===i));document.getElementById('n').textContent=i+1;location.hash=i+1}
+addEventListener('keydown',e=>{if(['ArrowRight',' ','PageDown'].includes(e.key)){e.preventDefault();go(i+1)}if(['ArrowLeft','PageUp'].includes(e.key))go(i-1)});
+addEventListener('click',e=>{go(e.clientX>innerWidth/2?i+1:i-1)});
+go((parseInt(location.hash.slice(1))||1)-1);
+</script></body></html>
